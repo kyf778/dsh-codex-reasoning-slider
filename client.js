@@ -12,27 +12,84 @@ window.__ModuleLoader__.load({
     // owns that) and merely stay transparent, so the picker never breaks.
     const primitives = (() => { try { return require('@deepseek-ai/dsh-client-ui-primitives'); } catch { return null; } })();
     const observeStickyMenuGroups = primitives && primitives.observeStickyMenuGroups;
-    // DSH's built-in `/model` picker searches through this same ranker
-    // (`searchMode: 'fuzzy-label'`), so reusing it keeps both pickers agreeing
-    // on what a query means. The require above is guarded, so a build without
-    // the package falls back to substring matching instead of breaking the picker.
+    // DSH removed `ui-primitives.rankByName` in 0.2.2-rc.2; 0.3.0 searches
+    // through @deepseek-ai/dsh-util-text-search, which is a Node-side library
+    // this raw browser bundle cannot require. Keep the old call when an older
+    // host still exports it, and otherwise use the local ranker below.
     const rankByName = primitives && primitives.rankByName;
-    /** Plain case-insensitive substring match, used when rankByName is absent. */
-    function matchSubstring(models, query) {
-      const needle = query.toLowerCase();
-      return models.filter(option => String(option.name || option.id).toLowerCase().includes(needle));
+    /** Case-, width- and diacritic-insensitive form of one search string. */
+    function foldModelText(value) {
+      const text = String(value ?? '');
+      if (/^[\x20-\x7e]*$/.test(text)) return text.toLowerCase();
+      return text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase();
     }
     /**
-     * Filter one provider's models by the typed query. rankByName matches the
-     * query as a case-insensitive ordered subsequence of the name (so "ds"
-     * finds "Deepseek-V4.1-Flash") and ranks prefix hits first. The official
-     * picker ranks the raw model rows the same way; a model without a name
-     * falls back to its id as the search key, which is what substring matching
-     * used to cover.
+     * Quality of an ordered-subsequence hit in [0, 0.99): tighter matches with
+     * fewer skipped characters rank first. Prefix and contiguous hits never
+     * reach this path; they score in higher tiers below.
      */
+    function modelSubsequenceQuality(term, text) {
+      let at = 0, first = -1, gaps = 0, last = -1;
+      for (const char of term) {
+        const found = text.indexOf(char, at);
+        if (found < 0) return undefined;
+        if (first < 0) first = found;
+        gaps += found - at;
+        at = found + char.length;
+        last = at;
+      }
+      const density = term.length / Math.max(1, last - first);
+      return Math.min(0.99, density * 0.7 + Math.max(0, 0.3 - gaps * 0.02));
+    }
+    /**
+     * One query term against one model. Tiers mirror the official picker:
+     * name/id prefix (4), name/id substring (3), ordered subsequence on the
+     * name/id (2 to 2.99), then description substring (1). Name and id are
+     * both fuzzy keys because official search uses `[model.name, model.id]`.
+     */
+    function scoreModelTerm(term, option) {
+      let best;
+      const take = score => { if (score !== undefined && (best === undefined || score > best)) best = score; };
+      for (const raw of [option.name || option.id, option.id]) {
+        if (typeof raw !== 'string' || raw === '') continue;
+        const text = foldModelText(raw);
+        if (text.startsWith(term)) take(4);
+        else if (text.includes(term)) take(3);
+        else {
+          const quality = modelSubsequenceQuality(term, text);
+          if (quality !== undefined) take(2 + quality);
+        }
+      }
+      if (typeof option.description === 'string' && foldModelText(option.description).includes(term)) take(1);
+      return best;
+    }
+    /**
+     * Local replacement for the removed rankByName: every whitespace-separated
+     * term must match name or id (or the description), higher tiers first and
+     * build order on ties. "ds" again finds "DeepSeek-V4.1-Flash".
+     */
+    function rankModelsLocally(models, query) {
+      const terms = String(query ?? '').trim().split(/\s+/u).map(foldModelText).filter(Boolean);
+      if (terms.length === 0) return models;
+      const ranked = [];
+      models.forEach((option, index) => {
+        let total = 0;
+        for (const term of terms) {
+          const score = scoreModelTerm(term, option);
+          if (score === undefined) return;
+          total += score;
+        }
+        ranked.push({ option, index, total });
+      });
+      ranked.sort((a, b) => b.total - a.total || a.index - b.index);
+      return ranked.map(entry => entry.option);
+    }
+    /** Filter and rank one provider's models by the typed query. */
     function matchModels(models, query) {
-      if (!rankByName) return matchSubstring(models, query);
-      return rankByName(models.map(option => ({ ...option, name: String(option.name || option.id) })), query);
+      if (typeof rankByName === 'function') {
+        return rankByName(models.map(option => ({ ...option, name: String(option.name || option.id) })), query);
+      }
+      return rankModelsLocally(models, query);
     }
     const NS = 'dsh-codex-reasoning-slider';
     const zh = {
